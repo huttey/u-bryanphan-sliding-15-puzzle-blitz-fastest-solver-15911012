@@ -1,25 +1,32 @@
 import os
 import sys
+import gc
 import zlib
 import base64
+from operator import itemgetter
 
+# Three disjoint 5-5-5 divisions of the 15 tiles.
 GROUPS = ((1, 2, 5, 6, 3), (4, 7, 8, 11, 12), (9, 10, 13, 14, 15),
-          (3, 4, 7, 8, 2), (1, 5, 6, 9, 10), (11, 12, 13, 14, 15))
+          (3, 4, 7, 8, 2), (1, 5, 6, 9, 10), (11, 12, 13, 14, 15),
+          (1, 5, 9, 13, 2), (6, 10, 14, 3, 7), (11, 15, 4, 8, 12))
 
-# neighbours of each cell: (cell, shift)
+# NB[blank] = ((cell, cell*4, step, dbase), ...) per neighbour cell.
+# step is blank-cell: a tile sliding from cell into blank moves by step.
+# dbase indexes DLT together with the tile: DLT[dbase | tile].
 NB = []
-for _p in range(16):
-    _r, _c = divmod(_p, 4)
+for _b in range(16):
+    _r, _c = divmod(_b, 4)
     _ns = []
     if _r > 0:
-        _ns.append((_p - 4, (_p - 4) * 4))
+        _ns.append((_b - 4, (_b - 4) * 4, 4, (((_b - 4) << 4) | _b) << 4))
     if _r < 3:
-        _ns.append((_p + 4, (_p + 4) * 4))
+        _ns.append((_b + 4, (_b + 4) * 4, -4, (((_b + 4) << 4) | _b) << 4))
     if _c > 0:
-        _ns.append((_p - 1, (_p - 1) * 4))
+        _ns.append((_b - 1, (_b - 1) * 4, 1, (((_b - 1) << 4) | _b) << 4))
     if _c < 3:
-        _ns.append((_p + 1, (_p + 1) * 4))
+        _ns.append((_b + 1, (_b + 1) * 4, -1, (((_b + 1) << 4) | _b) << 4))
     NB.append(tuple(_ns))
+NB = tuple(NB)
 
 # MD[tile*16+pos]
 MD = [0] * 256
@@ -28,27 +35,59 @@ for _t in range(1, 16):
     for _p in range(16):
         MD[_t * 16 + _p] = abs(_gr - _p // 4) + abs(_gc - _p % 4)
 
-# flat Manhattan delta: DLT[tile<<8 | from<<4 | to]
+# Flat Manhattan delta: DLT[((from<<4 | to) << 4) | tile]
 DLT = [0] * 4096
 for _t in range(16):
     for _q in range(16):
         for _b in range(16):
-            DLT[(_t << 8) | (_q << 4) | _b] = MD[_t * 16 + _b] - MD[_t * 16 + _q]
+            DLT[(((_q << 4) | _b) << 4) | _t] = MD[_t * 16 + _b] - MD[_t * 16 + _q]
 
-# tile -> (group index in division A, code shift, group index in division B, code shift)
+# Per tile: (table offset A, code-field shift A, offset B, shift B,
+# offset C, shift C, addend factor).  All nine group codes live in one
+# int, 20 bits per group (code = sum of tile positions << 4*i in group
+# order); a tile sliding by `step` cells adds step*factor to that int.
 TG = [None] * 16
 for _gi, _g in enumerate(GROUPS):
     for _i, _t in enumerate(_g):
-        if _gi < 3:
-            TG[_t] = [_gi, _i * 4, 0, 0]
-        else:
-            TG[_t][2] = _gi
-            TG[_t][3] = _i * 4
-TG = [tuple(x) if x else (0, 0, 0, 0) for x in TG]
+        _div = _gi // 3
+        if TG[_t] is None:
+            TG[_t] = [0, 0, 0, 0, 0, 0, 0]
+        TG[_t][_div * 2] = _gi << 20
+        TG[_t][_div * 2 + 1] = _gi * 20
+        TG[_t][6] += 1 << (_gi * 20 + _i * 4)
+TG = tuple(tuple(x) if x else (0, 0, 0, 0, 0, 0, 0) for x in TG)
 
+# INFO[blank] = ((cell, cell*4, per-tile info), ...) per neighbour.
+# Per-tile info folds everything a slide of that tile from cell into
+# blank needs: (offset A, shift A, offset B, shift B, offset C,
+# shift C, codes addend, Manhattan delta, packed-board xor factor).
+INFO = []
+for _b in range(16):
+    _es = []
+    for _q, _qshift, _step, _dbase in NB[_b]:
+        _ti = []
+        for _t in range(16):
+            _oa, _sa, _ob, _sb, _oc, _sc, _factor = TG[_t]
+            _ti.append((_oa, _sa, _ob, _sb, _oc, _sc, _step * _factor,
+                        DLT[_dbase | _t], (1 << _qshift) + (1 << (_b * 4))))
+        _es.append((_q, _qshift, tuple(_ti)))
+    INFO.append(tuple(_es))
+INFO = tuple(INFO)
+
+# table.txt: nine 2^20-byte delta tables concatenated, nibble-packed
+# (low nibble = even index), zlib-compressed, base64.  Each delta is
+# (blank-aware disjoint PDB cost for the group, minimised over blank
+# positions, minus the group's Manhattan sum) // 2, so Manhattan plus
+# twice a division's summed deltas never overestimates the optimum,
+# and taking the max over the three divisions stays admissible.
+_LOW = bytes(_b & 15 for _b in range(256))
+_HIGH = bytes(_b >> 4 for _b in range(256))
 with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "table.txt"), "rb") as _f:
-    _raw = zlib.decompress(base64.b64decode(_f.read()))
-TAB = [_raw[i * 1048576:(i + 1) * 1048576] for i in range(6)]
+    _packed = zlib.decompress(base64.b64decode(_f.read()))
+TAB = bytearray(len(_packed) * 2)
+TAB[0::2] = _packed.translate(_LOW)
+TAB[1::2] = _packed.translate(_HIGH)
+del _packed
 
 
 def solve(board):
@@ -65,83 +104,103 @@ def solve(board):
             manh += MD[t * 16 + p]
     if manh == 0:
         return 0
-    codes = []
-    deltas = []
+    codes = 0
+    da = db = dc = 0
     for gi, g in enumerate(GROUPS):
         code = 0
         for i, t in enumerate(g):
             code |= pos[t] << (i * 4)
-        codes.append(code)
-        deltas.append(TAB[gi][code])
-    da = deltas[0] + deltas[1] + deltas[2]
-    db = deltas[3] + deltas[4] + deltas[5]
-    h = manh + 2 * (da if da > db else db)
-    # node: g first so a bucket sort puts deepest nodes last (popped first);
-    # then packed, blank, prev, manh, h, codes, deltas, da, db
-    start = (0, packed, blank, -1, manh, h, tuple(codes), tuple(deltas), da, db)
+        codes |= code << (gi * 20)
+        if gi < 3:
+            da += TAB[(gi << 20) + code]
+        elif gi < 6:
+            db += TAB[(gi << 20) + code]
+        else:
+            dc += TAB[(gi << 20) + code]
+    m = da if da > db else db
+    if dc > m:
+        m = dc
+    h = manh + 2 * m
+    # Node: g, packed board, blank, prev blank cell, manh, h, codes,
+    # da, db, dc.  Old group deltas are recomputed from codes on use,
+    # so no per-group delta tuple is carried.  A* over f buckets:
+    # pathmax (child h at least parent h - 1) makes f non-decreasing
+    # along every path, so each bucket is entered once; nodes are
+    # reopened when reached with a smaller g, and the goal is accepted
+    # only when popped from the smallest f bucket, so g is optimal.
     buckets = [[] for _ in range(160)]
-    buckets[h].append(start)
+    buckets[h].append((0, packed, blank, -1, manh, h, codes, da, db, dc))
     best = {packed: 0}
     best_get = best.get
     cur = h
-    nb = NB
-    tg = TG
+    nb = INFO
     tab = TAB
-    dlt = DLT
+    by_g = itemgetter(0)
+    blen = 160
     while True:
-        while cur < len(buckets) and not buckets[cur]:
-            cur += 1
-            if cur < len(buckets) and buckets[cur]:
-                # deepest-g first within this f bucket; children appended
-                # later have larger g and pop before the sorted remainder
-                buckets[cur] = sorted(buckets[cur])
         bucket = buckets[cur]
-        node = bucket.pop()
-        g, packed, blank, prev, manh, h, codes, deltas, da, db = node
-        if best_get(packed) != g:
-            continue
-        if manh == 0:
-            return g
-        ng = g + 1
-        bshift = blank * 4
-        hmin = h - 1
-        for q, qshift in nb[blank]:
-            if q == prev:
+        while bucket:
+            g, packed, blank, prev, manh, h, codes, da, db, dc = bucket.pop()
+            if best_get(packed) != g:
                 continue
-            tile = (packed >> qshift) & 15
-            npacked = packed ^ (tile << qshift) ^ (tile << bshift)
-            old = best_get(npacked)
-            if old is not None and old <= ng:
-                continue
-            best[npacked] = ng
-            nmanh = manh + dlt[(tile << 8) | (q << 4) | blank]
-            ga, sa, gb, sb = tg[tile]
-            step = blank - q
-            nca = codes[ga] + (step << sa)
-            ncb = codes[gb] + (step << sb)
-            nda_val = tab[ga][nca]
-            ndb_val = tab[gb][ncb]
-            nda = da - deltas[ga] + nda_val
-            ndb = db - deltas[gb] + ndb_val
-            nh = nmanh + 2 * (nda if nda > ndb else ndb)
-            if nh < hmin:
-                nh = hmin
-            ncodes = list(codes)
-            ncodes[ga] = nca
-            ncodes[gb] = ncb
-            ndeltas = list(deltas)
-            ndeltas[ga] = nda_val
-            ndeltas[gb] = ndb_val
-            f = ng + nh
-            if f >= len(buckets):
-                buckets.extend([] for _ in range(f - len(buckets) + 32))
-            buckets[f].append((ng, npacked, q, blank, nmanh, nh,
-                                tuple(ncodes), tuple(ndeltas), nda, ndb))
+            if not manh:
+                return g
+            ng = g + 1
+            hmin = h - 1
+            for q, qshift, tinfo in nb[blank]:
+                if q == prev:
+                    continue
+                tile = (packed >> qshift) & 15
+                oa, sa, ob, sb, oc, sc, cadd, mdelta, pfactor = tinfo[tile]
+                npacked = packed ^ tile * pfactor
+                old = best_get(npacked)
+                if old is not None and old <= ng:
+                    continue
+                best[npacked] = ng
+                nmanh = manh + mdelta
+                ncodes = codes + cadd
+                nda = da - tab[oa + ((codes >> sa) & 1048575)] \
+                    + tab[oa + ((ncodes >> sa) & 1048575)]
+                ndb = db - tab[ob + ((codes >> sb) & 1048575)] \
+                    + tab[ob + ((ncodes >> sb) & 1048575)]
+                ndc = dc - tab[oc + ((codes >> sc) & 1048575)] \
+                    + tab[oc + ((ncodes >> sc) & 1048575)]
+                m = nda if nda > ndb else ndb
+                if ndc > m:
+                    m = ndc
+                nh = nmanh + 2 * m
+                if nh < hmin:
+                    nh = hmin
+                f = ng + nh
+                if f >= blen:
+                    buckets.extend([] for _ in range(f - blen + 32))
+                    blen = f + 32
+                buckets[f].append((ng, npacked, q, blank, nmanh, nh,
+                                    ncodes, nda, ndb, ndc))
+        cur += 1
+        if cur >= blen:
+            buckets.extend([] for _ in range(64))
+            blen += 64
+        if buckets[cur]:
+            # First entry into this f bucket: sort by g only so the
+            # deepest nodes pop first.  Children appended later have
+            # larger g and pop before the sorted remainder.
+            buckets[cur].sort(key=by_g)
 
 
 def main():
-    if os.path.isdir("/input"):
-        name = os.listdir("/input")[0]
+    # Search allocates only acyclic tuples/dicts; refcounting frees
+    # them, so cyclic GC is pure overhead here.
+    gc.disable()
+    in_dir = os.environ.get("MAKEFUN_INPUT_DIR")
+    out_dir = os.environ.get("MAKEFUN_OUTPUT_DIR")
+    if in_dir and out_dir:
+        name = sorted(os.listdir(in_dir))[0]
+        with open(os.path.join(in_dir, name), "rb") as f:
+            data = f.read()
+        out_path = os.path.join(out_dir, os.path.splitext(name)[0] + ".out")
+    elif os.path.isdir("/input"):
+        name = sorted(os.listdir("/input"))[0]
         with open(os.path.join("/input", name), "rb") as f:
             data = f.read()
         out_path = os.path.join("/output", os.path.splitext(name)[0] + ".out")

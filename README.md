@@ -8,9 +8,10 @@ Referral: https://make.fun/r/rsq9xkyh
 
 Exact minimum single-tile slides for each 4x4 sliding puzzle board.
 A* search with an admissible heuristic: Manhattan distance plus twice
-the larger of two additive disjoint pattern-database deltas (two
+the largest of three additive disjoint pattern-database deltas (three
 divisions of the 15 tiles into three 5-tile groups; table.txt holds
-the precomputed deltas). The heuristic never overestimates, nodes are
-reopened when reached with a smaller g, and the goal is accepted only
-when popped from the smallest f bucket, so the returned g is the
-proven optimum. No guessing, beam, or cutoff rules.
+the precomputed deltas, nibble-packed). The heuristic never
+overestimates, nodes are reopened when reached with a smaller g, and
+the goal is accepted only when popped from the smallest f bucket, so
+the returned g is the proven optimum. No guessing, beam, or cutoff
+rules.
